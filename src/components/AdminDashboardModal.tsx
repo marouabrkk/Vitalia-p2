@@ -35,6 +35,7 @@ export function AdminDashboardModal({
   const [statusLoading, setStatusLoading] = useState(false);
   const [envConfigured, setEnvConfigured] = useState(false);
   const [claimed, setClaimed] = useState(false);
+  const [storageMode, setStorageMode] = useState<'postgres' | 'sqlite' | 'tmp-sqlite' | null>(null);
 
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -54,9 +55,14 @@ export function AdminDashboardModal({
     setStatusLoading(true);
     try {
       const res = await fetch('/api/admin/status');
-      const data = (await res.json()) as { envConfigured: boolean; claimed: boolean };
+      const data = (await res.json()) as {
+        envConfigured: boolean;
+        claimed: boolean;
+        storageMode?: 'postgres' | 'sqlite' | 'tmp-sqlite';
+      };
       setEnvConfigured(data.envConfigured);
       setClaimed(data.claimed);
+      if (data.storageMode) setStorageMode(data.storageMode);
     } catch {
       // Ignore quietly
     } finally {
@@ -388,6 +394,12 @@ export function AdminDashboardModal({
                     />
                   </div>
 
+                  {storageMode === 'tmp-sqlite' && (
+                    <div className="p-3.5 rounded-md bg-[#F5DDE2]/60 border border-[#C83E55]/30 text-xs text-[#701D35] leading-relaxed">
+                      Vercel sans base distante détecté : ajoutez une base PostgreSQL (ex. Neon dans Vercel Storage) et la variable <code className="font-mono">ADMIN_PASSCODE</code> pour conserver définitivement les souvenirs, photos et réglages.
+                    </div>
+                  )}
+
                   {authError && (
                     <p role="alert" className="text-sm text-[#C83E55]">
                       {authError}
@@ -419,9 +431,11 @@ export function AdminDashboardModal({
                   <span>
                     Stockage actif :{' '}
                     <strong className="text-[#701D35]">
-                      {overview.storageMode === 'supabase'
-                        ? 'Supabase configuré'
-                        : 'Base SQLite serveur (persistante)'}
+                      {overview.storageMode === 'postgres'
+                        ? 'PostgreSQL cloud (persistant)'
+                        : overview.storageMode === 'tmp-sqlite'
+                          ? 'Temporaire Vercel (/tmp — connectez Postgres dans Vercel Storage)'
+                          : 'Base SQLite serveur (persistante)'}
                     </strong>
                   </span>
                 </div>

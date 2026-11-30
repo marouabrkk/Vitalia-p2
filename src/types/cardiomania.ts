@@ -50,7 +50,7 @@ export interface UploadedPhotoInfo {
 }
 
 export interface PublicConfig {
-  storageMode: 'supabase' | 'sqlite';
+  storageMode: 'postgres' | 'sqlite' | 'tmp-sqlite';
   autoApprove: boolean;
   appUrl: string;
   heroPhotoUrl: string;
@@ -67,7 +67,7 @@ export interface AdminOverview {
     totalPhotos: number;
   };
   autoApprove: boolean;
-  storageMode: 'supabase' | 'sqlite';
+  storageMode: 'postgres' | 'sqlite' | 'tmp-sqlite';
   heroPhotoUrl: string;
   tributePhotoUrl: string;
   memories: Memory[];
