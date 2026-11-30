@@ -82,7 +82,7 @@ function seedInitialData() {
     `);
 
     const defaultCategories = [
-      ['cat-teachers', 'teachers', 'Un mot pour nos enseignants', 'Remerciements et hommages à nos professeurs et encadrants.', 1, 1],
+      ['cat-teachers', 'teachers', 'Un mot pour nos enseignants', 'Remerciements et hommages à nos professeurs .', 1, 1],
       ['cat-favorite', 'favorite', 'Mon meilleur souvenir', 'Un instant gravé durant ce module de cardiologie.', 2, 1],
       ['cat-funny', 'funny', 'Moment drôle en cardio', 'Anecdotes, fous rires en amphithéâtre ou en stage.', 3, 1],
       ['cat-future', 'future', 'Aux futurs étudiants', 'Conseils et encouragements pour les prochaines promotions.', 4, 1],
