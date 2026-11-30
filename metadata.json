@@ -1,0 +1,6 @@
+{
+  "name": "CARDIOMANIA 2026",
+  "description": "Livre d'or numérique et célébration de fin de module de Cardiologie — Promotion 2026.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

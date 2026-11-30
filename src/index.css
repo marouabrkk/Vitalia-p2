@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+@theme {
+  --font-serif: "Cormorant Garamond", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-burgundy: #701D35;
+  --color-burgundy-deep: #531326;
+  --color-cherry: #C83E55;
+  --color-ivory: #FFF9F5;
+  --color-blush: #F5DDE2;
+  --color-champagne: #D9B98C;
+  --color-ink: #1F1216;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: #FFF9F5;
+    color: #1F1216;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, .font-editorial {
+    font-family: var(--font-serif);
+  }
+}
+
+@keyframes ecg-draw {
+  0% {
+    stroke-dashoffset: 1200;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes pulse-gentle {
+  0%, 100% {
+    transform: scale(1);
+  }
+  14% {
+    transform: scale(1.045);
+  }
+  28% {
+    transform: scale(1);
+  }
+  42% {
+    transform: scale(1.028);
+  }
+  70% {
+    transform: scale(1);
+  }
+}
+
+@keyframes shimmer-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(200%);
+  }
+}
+
+.animate-ecg-draw {
+  stroke-dasharray: 1200;
+  animation: ecg-draw 3.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-heart-lubdub {
+  animation: pulse-gentle 2.2s ease-in-out infinite;
+}
+
+.animate-shimmer-sweep {
+  animation: shimmer-sweep 4.5s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-ecg-draw,
+  .animate-heart-lubdub,
+  .animate-shimmer-sweep {
+    animation: none !important;
+  }
+}
