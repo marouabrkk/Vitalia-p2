@@ -43,6 +43,7 @@ export function AdminDashboardModal({
 
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<AdminTab>('moderation');
   const [statusFilter, setStatusFilter] = useState<'all' | MemoryStatus>('all');
   const [actionMsg, setActionMsg] = useState<string | null>(null);
@@ -55,6 +56,7 @@ export function AdminDashboardModal({
     setStatusLoading(true);
     try {
       const res = await fetch('/api/admin/status');
+      if (!res.ok) return;
       const data = (await res.json()) as {
         envConfigured: boolean;
         claimed: boolean;
@@ -73,16 +75,27 @@ export function AdminDashboardModal({
   const fetchOverview = useCallback(
     async (token: string) => {
       setLoadingOverview(true);
+      setOverviewError(null);
       try {
         const res = await fetch('/api/admin/overview', {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.status === 401) {
           onTokenChange(null);
+          setAuthError('Session expirée ou clé serveur renouvelée. Veuillez vous reconnecter.');
           return;
         }
-        const data = (await res.json()) as AdminOverview;
-        setOverview(data);
+        const payload = (await res.json().catch(() => null)) as
+          | (AdminOverview & { error?: string })
+          | null;
+        if (!res.ok || !payload || !payload.stats) {
+          throw new Error(payload?.error || 'Impossible de charger le tableau de bord administrateur.');
+        }
+        setOverview(payload);
+      } catch (err) {
+        setOverviewError(
+          err instanceof Error ? err.message : 'Erreur réseau lors du chargement du tableau de bord.',
+        );
       } finally {
         setLoadingOverview(false);
       }
@@ -95,6 +108,9 @@ export function AdminDashboardModal({
     fetchAuthStatus();
     if (adminToken) {
       fetchOverview(adminToken);
+    } else {
+      setOverview(null);
+      setOverviewError(null);
     }
   }, [open, adminToken, fetchAuthStatus, fetchOverview]);
 
@@ -113,13 +129,12 @@ export function AdminDashboardModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }),
       });
-      const payload = (await res.json()) as { token?: string; error?: string };
-      if (!res.ok || !payload.token) {
-        throw new Error(payload.error || 'Authentification refusée.');
+      const payload = (await res.json().catch(() => null)) as { token?: string; error?: string } | null;
+      if (!res.ok || !payload?.token) {
+        throw new Error(payload?.error || 'Authentification refusée.');
       }
       setPassword('');
       onTokenChange(payload.token);
-      await fetchOverview(payload.token);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Erreur de connexion.');
     } finally {
@@ -317,7 +332,9 @@ export function AdminDashboardModal({
       role="dialog"
       aria-modal="true"
       aria-label="Gestion privée Cardio P2 vitalia"
-      onClick={onClose}
+      onClick={() => {
+        if (!adminToken) onClose();
+      }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -422,6 +439,20 @@ export function AdminDashboardModal({
             </div>
           ) : loadingOverview && !overview ? (
             <p className="text-center py-12 text-sm text-[#701D35]">Chargement du tableau de bord…</p>
+          ) : overviewError && !overview ? (
+            <div className="max-w-md mx-auto py-12 text-center space-y-4">
+              <p role="alert" className="text-sm text-[#C83E55]">
+                {overviewError}
+              </p>
+              <button
+                type="button"
+                onClick={() => adminToken && fetchOverview(adminToken)}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-[#FFF9F5] bg-[#701D35] hover:bg-[#531326] rounded-md cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Réessayer</span>
+              </button>
+            </div>
           ) : overview ? (
             <div className="space-y-6">
               {/* Top Settings & Storage Status Bar */}
