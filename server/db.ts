@@ -1,8 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
+import dotenv from 'dotenv';
 import { Pool } from 'pg';
+
+dotenv.config();
 
 export type StorageMode = 'postgres' | 'sqlite' | 'tmp-sqlite';
 
@@ -130,15 +133,33 @@ export function generateId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID()}`;
 }
 
-function getPostgresConnectionString(): string | null {
-  const candidates = [
+export function getPostgresConnectionString(): string | null {
+  const directCandidates = [
+    process.env.STORAGE_POSTGRES_URL,
+    process.env.STORAGE_DATABASE_URL,
+    process.env.STORAGE_POSTGRES_PRISMA_URL,
     process.env.POSTGRES_URL,
     process.env.DATABASE_URL,
     process.env.POSTGRES_PRISMA_URL,
+    process.env.NEON_DATABASE_URL,
+    process.env.STORAGE_POSTGRES_URL_NON_POOLING,
+    process.env.STORAGE_DATABASE_URL_UNPOOLED,
+    process.env.POSTGRES_URL_NON_POOLING,
+    process.env.DATABASE_URL_UNPOOLED,
   ];
-  for (const candidate of candidates) {
+  for (const candidate of directCandidates) {
     const trimmed = candidate?.trim();
-    if (trimmed) return trimmed;
+    if (trimmed && /^postgres(ql)?:\/\//i.test(trimmed)) {
+      return trimmed;
+    }
+  }
+
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!/(_POSTGRES_URL|_DATABASE_URL)$/i.test(key)) continue;
+    const trimmed = value?.trim();
+    if (trimmed && /^postgres(ql)?:\/\//i.test(trimmed)) {
+      return trimmed;
+    }
   }
   return null;
 }
@@ -153,19 +174,19 @@ const LOCAL_DATA_DIR = IS_VERCEL
   ? path.resolve('/tmp', 'cardiomania-data')
   : path.resolve(process.cwd(), 'data');
 
-const POSTGRES_URL = getPostgresConnectionString();
+export function getStorageMode(): StorageMode {
+  if (getPostgresConnectionString()) return 'postgres';
+  return IS_VERCEL ? 'tmp-sqlite' : 'sqlite';
+}
 
-export const STORAGE_MODE: StorageMode = POSTGRES_URL
-  ? 'postgres'
-  : IS_VERCEL
-    ? 'tmp-sqlite'
-    : 'sqlite';
+export const STORAGE_MODE: StorageMode = getStorageMode();
 
 let sqliteDb: DatabaseSync | null = null;
 let pgPool: Pool | null = null;
+let pgPoolUrl: string | null = null;
 let initPromise: Promise<void> | null = null;
 
-function getSqlite(): DatabaseSync {
+async function getSqlite(): Promise<DatabaseSync> {
   if (sqliteDb) return sqliteDb;
   if (!fs.existsSync(LOCAL_DATA_DIR)) {
     fs.mkdirSync(LOCAL_DATA_DIR, { recursive: true });
@@ -173,8 +194,9 @@ function getSqlite(): DatabaseSync {
   if (!fs.existsSync(LOCAL_UPLOADS_DIR)) {
     fs.mkdirSync(LOCAL_UPLOADS_DIR, { recursive: true });
   }
+  const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
   const dbPath = path.join(LOCAL_DATA_DIR, 'cardiomania.db');
-  sqliteDb = new DatabaseSync(dbPath);
+  sqliteDb = new SqliteDatabaseSync(dbPath);
   sqliteDb.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
@@ -184,22 +206,29 @@ function getSqlite(): DatabaseSync {
 }
 
 function getPgPool(): Pool {
-  if (pgPool) return pgPool;
-  if (!POSTGRES_URL) {
+  const connStr = getPostgresConnectionString();
+  if (!connStr) {
     throw new Error('PostgreSQL connection string missing.');
   }
+  if (pgPool && pgPoolUrl === connStr) return pgPool;
   const isLocalHost =
-    POSTGRES_URL.includes('localhost') || POSTGRES_URL.includes('127.0.0.1');
+    connStr.includes('localhost') || connStr.includes('127.0.0.1');
   pgPool = new Pool({
-    connectionString: POSTGRES_URL,
+    connectionString: connStr,
     ssl: isLocalHost ? false : { rejectUnauthorized: false },
-    max: 5,
+    max: 3,
+    idleTimeoutMillis: 10000,
+    connectionTimeoutMillis: 10000,
   });
+  pgPool.on('error', (err) => {
+    console.error('Unexpected PostgreSQL pool error:', err);
+  });
+  pgPoolUrl = connStr;
   return pgPool;
 }
 
 async function initSqlite(): Promise<void> {
-  const db = getSqlite();
+  const db = await getSqlite();
   db.exec(`
     CREATE TABLE IF NOT EXISTS categories (
       id TEXT PRIMARY KEY,
@@ -412,7 +441,7 @@ async function initPostgres(): Promise<void> {
 
 export async function ensureDbReady(): Promise<void> {
   if (!initPromise) {
-    initPromise = (STORAGE_MODE === 'postgres' ? initPostgres() : initSqlite()).catch((err) => {
+    initPromise = (getStorageMode() === 'postgres' ? initPostgres() : initSqlite()).catch((err) => {
       initPromise = null;
       throw err;
     });
@@ -422,14 +451,14 @@ export async function ensureDbReady(): Promise<void> {
 
 export async function getSetting(key: string): Promise<string | null> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<{ value: string }>(
       'SELECT value FROM app_settings WHERE key = $1',
       [key],
     );
     return res.rows[0]?.value ?? null;
   }
-  const row = getSqlite().prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as
+  const row = (await getSqlite()).prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as
     | { value: string }
     | undefined;
   return row ? row.value : null;
@@ -437,7 +466,7 @@ export async function getSetting(key: string): Promise<string | null> {
 
 export async function setSetting(key: string, value: string): Promise<void> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     await getPgPool().query(
       `INSERT INTO app_settings (key, value) VALUES ($1, $2)
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
@@ -445,7 +474,7 @@ export async function setSetting(key: string, value: string): Promise<void> {
     );
     return;
   }
-  getSqlite()
+  (await getSqlite())
     .prepare(
       `INSERT INTO app_settings (key, value) VALUES (?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
@@ -455,7 +484,7 @@ export async function setSetting(key: string, value: string): Promise<void> {
 
 export async function claimAdminPasswordHash(hash: string): Promise<boolean> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query(
       `INSERT INTO app_settings (key, value) VALUES ('admin_password_hash', $1)
        ON CONFLICT (key) DO NOTHING
@@ -464,7 +493,7 @@ export async function claimAdminPasswordHash(hash: string): Promise<boolean> {
     );
     return (res.rowCount ?? 0) > 0;
   }
-  const res = getSqlite()
+  const res = (await getSqlite())
     .prepare(
       `INSERT OR IGNORE INTO app_settings (key, value) VALUES ('admin_password_hash', ?)`,
     )
@@ -481,14 +510,14 @@ export async function getOrCreateSigningSecret(): Promise<string> {
   if (existing) return existing;
 
   const generated = crypto.randomBytes(32).toString('hex');
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     await getPgPool().query(
       `INSERT INTO app_settings (key, value) VALUES ('session_signing_secret', $1)
        ON CONFLICT (key) DO NOTHING`,
       [generated],
     );
   } else {
-    getSqlite()
+    (await getSqlite())
       .prepare(`INSERT OR IGNORE INTO app_settings (key, value) VALUES ('session_signing_secret', ?)`)
       .run(generated);
   }
@@ -497,41 +526,41 @@ export async function getOrCreateSigningSecret(): Promise<string> {
 
 export async function listCategories(): Promise<CategoryRow[]> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<CategoryRow>(
       'SELECT id, slug, label, description, sort_order, is_system FROM categories ORDER BY sort_order ASC, label ASC',
     );
     return res.rows;
   }
-  return getSqlite()
+  return (await getSqlite())
     .prepare('SELECT id, slug, label, description, sort_order, is_system FROM categories ORDER BY sort_order ASC, label ASC')
     .all() as unknown as CategoryRow[];
 }
 
 export async function getCategoryBySlug(slug: string): Promise<CategoryRow | undefined> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<CategoryRow>(
       'SELECT id, slug, label, description, sort_order, is_system FROM categories WHERE slug = $1',
       [slug],
     );
     return res.rows[0];
   }
-  return getSqlite()
+  return (await getSqlite())
     .prepare('SELECT id, slug, label, description, sort_order, is_system FROM categories WHERE slug = ?')
     .get(slug) as unknown as CategoryRow | undefined;
 }
 
 export async function getCategoryById(id: string): Promise<CategoryRow | undefined> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<CategoryRow>(
       'SELECT id, slug, label, description, sort_order, is_system FROM categories WHERE id = $1',
       [id],
     );
     return res.rows[0];
   }
-  return getSqlite()
+  return (await getSqlite())
     .prepare('SELECT id, slug, label, description, sort_order, is_system FROM categories WHERE id = ?')
     .get(id) as unknown as CategoryRow | undefined;
 }
@@ -539,7 +568,7 @@ export async function getCategoryById(id: string): Promise<CategoryRow | undefin
 export async function createCategory(label: string, slug: string, description: string): Promise<CategoryRow> {
   await ensureDbReady();
   const id = generateId('cat');
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const pool = getPgPool();
     const maxRes = await pool.query<{ maxorder: number }>(
       'SELECT COALESCE(MAX(sort_order), 0)::int as maxorder FROM categories',
@@ -554,7 +583,7 @@ export async function createCategory(label: string, slug: string, description: s
     return inserted.rows[0];
   }
 
-  const db = getSqlite();
+  const db = await getSqlite();
   const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order), 0) as maxOrder FROM categories').get() as {
     maxOrder: number;
   };
@@ -566,14 +595,14 @@ export async function createCategory(label: string, slug: string, description: s
 
 export async function countMemoriesInCategory(slug: string): Promise<number> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<{ count: string }>(
       'SELECT COUNT(*)::text as count FROM memories WHERE category_slug = $1',
       [slug],
     );
     return Number(res.rows[0]?.count || 0);
   }
-  const row = getSqlite()
+  const row = (await getSqlite())
     .prepare('SELECT COUNT(*) as count FROM memories WHERE category_slug = ?')
     .get(slug) as { count: number };
   return row.count;
@@ -581,11 +610,11 @@ export async function countMemoriesInCategory(slug: string): Promise<number> {
 
 export async function deleteCategory(id: string): Promise<void> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     await getPgPool().query('DELETE FROM categories WHERE id = $1', [id]);
     return;
   }
-  getSqlite().prepare('DELETE FROM categories WHERE id = ?').run(id);
+  (await getSqlite()).prepare('DELETE FROM categories WHERE id = ?').run(id);
 }
 
 export async function listApprovedMemories(opts: {
@@ -597,7 +626,7 @@ export async function listApprovedMemories(opts: {
   await ensureDbReady();
   const { category, search, limit, offset } = opts;
 
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const pool = getPgPool();
     const conditions: string[] = ["status = 'approved'"];
     const params: unknown[] = [];
@@ -627,7 +656,7 @@ export async function listApprovedMemories(opts: {
     return { memories: rowsRes.rows, total };
   }
 
-  const db = getSqlite();
+  const db = await getSqlite();
   const conditions: string[] = ["status = 'approved'"];
   const params: (string | number)[] = [];
 
@@ -652,22 +681,22 @@ export async function listApprovedMemories(opts: {
 
 export async function listAllMemories(): Promise<MemoryRow[]> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<MemoryRow>('SELECT * FROM memories ORDER BY created_at DESC');
     return res.rows;
   }
-  return getSqlite()
+  return (await getSqlite())
     .prepare('SELECT * FROM memories ORDER BY created_at DESC')
     .all() as unknown as MemoryRow[];
 }
 
 export async function getMemoryById(id: string): Promise<MemoryRow | undefined> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<MemoryRow>('SELECT * FROM memories WHERE id = $1', [id]);
     return res.rows[0];
   }
-  return getSqlite().prepare('SELECT * FROM memories WHERE id = ?').get(id) as unknown as MemoryRow | undefined;
+  return (await getSqlite()).prepare('SELECT * FROM memories WHERE id = ?').get(id) as unknown as MemoryRow | undefined;
 }
 
 export async function createMemory(input: {
@@ -683,7 +712,7 @@ export async function createMemory(input: {
   const id = generateId('mem');
   const createdAt = new Date().toISOString();
 
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<MemoryRow>(
       `INSERT INTO memories (id, author_name, is_anonymous, category_slug, message, emoji, photo_url, status, likes_count, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9)
@@ -703,7 +732,7 @@ export async function createMemory(input: {
     return res.rows[0];
   }
 
-  const db = getSqlite();
+  const db = await getSqlite();
   db.prepare(
     `INSERT INTO memories (id, author_name, is_anonymous, category_slug, message, emoji, photo_url, status, likes_count, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
@@ -727,38 +756,38 @@ export async function updateMemoryAdmin(
   photoUrl: string | null,
 ): Promise<MemoryRow | undefined> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<MemoryRow>(
       'UPDATE memories SET status = $1, photo_url = $2 WHERE id = $3 RETURNING *',
       [status, photoUrl, id],
     );
     return res.rows[0];
   }
-  const db = getSqlite();
+  const db = await getSqlite();
   db.prepare('UPDATE memories SET status = ?, photo_url = ? WHERE id = ?').run(status, photoUrl, id);
   return db.prepare('SELECT * FROM memories WHERE id = ?').get(id) as unknown as MemoryRow | undefined;
 }
 
 export async function deleteMemory(id: string): Promise<boolean> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query('DELETE FROM memories WHERE id = $1', [id]);
     return (res.rowCount ?? 0) > 0;
   }
-  const res = getSqlite().prepare('DELETE FROM memories WHERE id = ?').run(id);
+  const res = (await getSqlite()).prepare('DELETE FROM memories WHERE id = ?').run(id);
   return Number(res.changes) > 0;
 }
 
 export async function incrementMemoryHeart(id: string): Promise<{ id: string; likes_count: number } | null> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<{ id: string; likes_count: number }>(
       "UPDATE memories SET likes_count = likes_count + 1 WHERE id = $1 AND status = 'approved' RETURNING id, likes_count",
       [id],
     );
     return res.rows[0] || null;
   }
-  const db = getSqlite();
+  const db = await getSqlite();
   const res = db
     .prepare("UPDATE memories SET likes_count = likes_count + 1 WHERE id = ? AND status = 'approved'")
     .run(id);
@@ -771,24 +800,24 @@ export async function incrementMemoryHeart(id: string): Promise<{ id: string; li
 
 export async function listApprovedJokes(): Promise<JokeRow[]> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<JokeRow>(
       "SELECT * FROM inside_jokes WHERE status = 'approved' ORDER BY created_at DESC",
     );
     return res.rows;
   }
-  return getSqlite()
+  return (await getSqlite())
     .prepare("SELECT * FROM inside_jokes WHERE status = 'approved' ORDER BY created_at DESC")
     .all() as unknown as JokeRow[];
 }
 
 export async function listAllJokes(): Promise<JokeRow[]> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<JokeRow>('SELECT * FROM inside_jokes ORDER BY created_at DESC');
     return res.rows;
   }
-  return getSqlite()
+  return (await getSqlite())
     .prepare('SELECT * FROM inside_jokes ORDER BY created_at DESC')
     .all() as unknown as JokeRow[];
 }
@@ -797,7 +826,7 @@ export async function createJoke(quote: string, authorName: string | null): Prom
   await ensureDbReady();
   const id = generateId('joke');
   const createdAt = new Date().toISOString();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<JokeRow>(
       `INSERT INTO inside_jokes (id, quote, author_name, heart_beats, status, created_at)
        VALUES ($1, $2, $3, 0, 'approved', $4)
@@ -806,7 +835,7 @@ export async function createJoke(quote: string, authorName: string | null): Prom
     );
     return res.rows[0];
   }
-  const db = getSqlite();
+  const db = await getSqlite();
   db.prepare(
     `INSERT INTO inside_jokes (id, quote, author_name, heart_beats, status, created_at)
      VALUES (?, ?, ?, 0, 'approved', ?)`,
@@ -816,14 +845,14 @@ export async function createJoke(quote: string, authorName: string | null): Prom
 
 export async function incrementJokeBeat(id: string): Promise<{ id: string; heart_beats: number } | null> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<{ id: string; heart_beats: number }>(
       "UPDATE inside_jokes SET heart_beats = heart_beats + 1 WHERE id = $1 AND status = 'approved' RETURNING id, heart_beats",
       [id],
     );
     return res.rows[0] || null;
   }
-  const db = getSqlite();
+  const db = await getSqlite();
   const res = db
     .prepare("UPDATE inside_jokes SET heart_beats = heart_beats + 1 WHERE id = ? AND status = 'approved'")
     .run(id);
@@ -836,23 +865,23 @@ export async function incrementJokeBeat(id: string): Promise<{ id: string; heart
 
 export async function deleteJoke(id: string): Promise<boolean> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query('DELETE FROM inside_jokes WHERE id = $1', [id]);
     return (res.rowCount ?? 0) > 0;
   }
-  const res = getSqlite().prepare('DELETE FROM inside_jokes WHERE id = ?').run(id);
+  const res = (await getSqlite()).prepare('DELETE FROM inside_jokes WHERE id = ?').run(id);
   return Number(res.changes) > 0;
 }
 
 export async function listTimeline(): Promise<TimelineRow[]> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<TimelineRow>(
       'SELECT id, step_number, title, subtitle, date_label, description, sort_order FROM timeline_chapters ORDER BY sort_order ASC',
     );
     return res.rows;
   }
-  return getSqlite()
+  return (await getSqlite())
     .prepare('SELECT id, step_number, title, subtitle, date_label, description, sort_order FROM timeline_chapters ORDER BY sort_order ASC')
     .all() as unknown as TimelineRow[];
 }
@@ -865,14 +894,14 @@ export async function updateTimelineChapter(
   description: string,
 ): Promise<TimelineRow | undefined> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<TimelineRow>(
       'UPDATE timeline_chapters SET title = $1, subtitle = $2, date_label = $3, description = $4 WHERE id = $5 RETURNING *',
       [title, subtitle, dateLabel, description, id],
     );
     return res.rows[0];
   }
-  const db = getSqlite();
+  const db = await getSqlite();
   const res = db
     .prepare('UPDATE timeline_chapters SET title = ?, subtitle = ?, date_label = ?, description = ? WHERE id = ?')
     .run(title, subtitle, dateLabel, description, id);
@@ -882,7 +911,7 @@ export async function updateTimelineChapter(
 
 export async function saveUploadedFile(filename: string, mimeType: string, buffer: Buffer): Promise<void> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const createdAt = new Date().toISOString();
     await getPgPool().query(
       `INSERT INTO uploaded_files (filename, mime_type, data_base64, size_bytes, created_at)
@@ -907,7 +936,7 @@ export async function readUploadedFile(
   filename: string,
 ): Promise<{ buffer: Buffer; mimeType: string } | null> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<{ mime_type: string; data_base64: string }>(
       'SELECT mime_type, data_base64 FROM uploaded_files WHERE filename = $1',
       [filename],
@@ -934,7 +963,7 @@ export async function readUploadedFile(
 
 export async function listUploadedFiles(): Promise<UploadedFileMeta[]> {
   await ensureDbReady();
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const res = await getPgPool().query<{ filename: string; size_bytes: number; created_at: string }>(
       'SELECT filename, size_bytes, created_at FROM uploaded_files ORDER BY created_at DESC',
     );
@@ -964,7 +993,7 @@ export async function listUploadedFiles(): Promise<UploadedFileMeta[]> {
 export async function deleteUploadedFileAndReferences(filename: string): Promise<void> {
   await ensureDbReady();
   const photoUrl = `/uploads/${filename}`;
-  if (STORAGE_MODE === 'postgres') {
+  if (getStorageMode() === 'postgres') {
     const pool = getPgPool();
     await pool.query('DELETE FROM uploaded_files WHERE filename = $1', [filename]);
     await pool.query('UPDATE memories SET photo_url = NULL WHERE photo_url = $1', [photoUrl]);
@@ -978,5 +1007,5 @@ export async function deleteUploadedFileAndReferences(filename: string): Promise
   if (fs.existsSync(targetPath)) {
     fs.unlinkSync(targetPath);
   }
-  getSqlite().prepare('UPDATE memories SET photo_url = NULL WHERE photo_url = ?').run(photoUrl);
+  (await getSqlite()).prepare('UPDATE memories SET photo_url = NULL WHERE photo_url = ?').run(photoUrl);
 }

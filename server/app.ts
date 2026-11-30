@@ -2,7 +2,6 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import {
-  STORAGE_MODE,
   claimAdminPasswordHash,
   countMemoriesInCategory,
   createCategory,
@@ -12,12 +11,14 @@ import {
   deleteJoke,
   deleteMemory,
   deleteUploadedFileAndReferences,
+  ensureDbReady,
   generateId,
   getCategoryById,
   getCategoryBySlug,
   getMemoryById,
   getOrCreateSigningSecret,
   getSetting,
+  getStorageMode,
   incrementJokeBeat,
   incrementMemoryHeart,
   listAllJokes,
@@ -196,6 +197,17 @@ export function createApiApp(): Express {
   // ---------------- PUBLIC API ----------------
 
   app.get(
+    '/api/health',
+    asyncHandler(async (_req: Request, res: Response) => {
+      await ensureDbReady();
+      res.json({
+        ok: true,
+        storageMode: getStorageMode(),
+      });
+    }),
+  );
+
+  app.get(
     '/api/config',
     asyncHandler(async (req: Request, res: Response) => {
       const autoApprove = (await getSetting('auto_approve_memories')) === 'true';
@@ -205,7 +217,7 @@ export function createApiApp(): Express {
       const protocol = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
       const inferredUrl = forwardedHost ? `${protocol}://${forwardedHost}` : '';
       res.json({
-        storageMode: STORAGE_MODE,
+        storageMode: getStorageMode(),
         autoApprove,
         appUrl: process.env.APP_URL?.trim() || inferredUrl,
         heroPhotoUrl,
@@ -387,7 +399,7 @@ export function createApiApp(): Express {
       res.json({
         envConfigured: Boolean(envPass),
         claimed: Boolean(storedHash),
-        storageMode: STORAGE_MODE,
+        storageMode: getStorageMode(),
       });
     }),
   );
@@ -488,7 +500,7 @@ export function createApiApp(): Express {
       res.json({
         stats,
         autoApprove: autoApproveVal === 'true',
-        storageMode: STORAGE_MODE,
+        storageMode: getStorageMode(),
         heroPhotoUrl: heroPhoto || DEFAULT_HERO_PHOTO,
         tributePhotoUrl: tributePhoto || DEFAULT_TRIBUTE_PHOTO,
         memories,
